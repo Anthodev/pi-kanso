@@ -1,0 +1,287 @@
+name: Publish npm
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-npm-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  NODE_VERSION: "24"
+
+jobs:
+  validate-and-package:
+    name: Validate and package
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      sha256: ${{ steps.manifest.outputs.sha256 }}
+    permissions:
+      contents: read
+    steps:
+      - name: Check out tagged GitHub relay
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Validate relay manifest
+        id: manifest
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/develop
+          [[ -f release.json && ! -L release.json ]]
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, os, re
+
+          def unique_object(pairs):
+              if len(dict(pairs)) != len(pairs):
+                  raise ValueError("Duplicate manifest key")
+              return dict(pairs)
+
+          with open("release.json", encoding="utf-8") as file:
+              release = json.load(file, object_pairs_hook=unique_object)
+          if not isinstance(release, dict) or release.keys() != {"tag", "commit", "sha256"}:
+              raise ValueError("Expected exactly tag, commit and sha256")
+          tag = os.environ["GITHUB_REF_NAME"]
+          if not re.fullmatch(r"v(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*)){2}", tag) or release["tag"] != tag:
+              raise ValueError("Expected the GitHub release tag vX.Y.Z")
+          for key, size in (("commit", 40), ("sha256", 64)):
+              value = release[key]
+              if not isinstance(value, str) or len(value) != size or not re.fullmatch("[0-9a-f]+", value):
+                  raise ValueError(f"Invalid {key}")
+              print(f"{key}={value}")
+          PY
+
+      - name: Fetch and verify the public Tangled candidate
+        shell: bash
+        env:
+          SOURCE_COMMIT: ${{ steps.manifest.outputs.commit }}
+          GIT_TERMINAL_PROMPT: "0"
+        run: |
+          set -euo pipefail
+          git init --object-format=sha1 "$RUNNER_TEMP/source"
+          cd "$RUNNER_TEMP/source"
+          tag="refs/tags/$GITHUB_REF_NAME"
+          git fetch --no-tags https://knot1.tangled.sh/did:plc:7rh3ntnujsffmgxpt3akpebc \
+            "$tag:$tag" refs/heads/develop:refs/remotes/tangled/develop
+          test "$(git rev-parse --verify "$tag^{commit}")" = "$SOURCE_COMMIT"
+          git merge-base --is-ancestor "$SOURCE_COMMIT" refs/remotes/tangled/develop
+          git checkout --detach "$SOURCE_COMMIT"
+
+      - name: Install Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          package-manager-cache: false
+
+      - name: Validate release candidate
+        working-directory: ${{ runner.temp }}/source
+        env:
+          SOURCE_COMMIT: ${{ steps.manifest.outputs.commit }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/candidate-notes"
+          tag="$(node .tangled/candidate.mjs "$SOURCE_COMMIT" "$out" "$GITHUB_REF_NAME")"
+          if [ "$tag" != "$GITHUB_REF_NAME" ]; then
+            echo "Candidate tag '$tag' does not match '$GITHUB_REF_NAME'." >&2
+            exit 1
+          fi
+          test -s "$out/release-notes.md"
+
+      - name: Install dependencies
+        working-directory: ${{ runner.temp }}/source
+        run: npm ci --ignore-scripts
+
+      - name: Check
+        working-directory: ${{ runner.temp }}/source
+        run: npm run check
+
+      - name: Test release candidate script
+        working-directory: ${{ runner.temp }}/source
+        run: node --test .tangled/candidate.test.mjs
+
+      - name: Package tarball and checksums
+        working-directory: ${{ runner.temp }}/source
+        env:
+          EXPECTED_SHA256: ${{ steps.manifest.outputs.sha256 }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/release"
+          archive="pi-kanso-${GITHUB_REF_NAME#v}.tgz"
+          mkdir -p "$out"
+          bash .tangled/pack.sh "$out"
+          test -f "$out/$archive"
+          printf '%s  %s\n' "$EXPECTED_SHA256" "$archive" > "$out/SHA256SUMS"
+          (cd "$out" && sha256sum --check --strict SHA256SUMS)
+
+      - name: Upload release candidate
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-candidate-${{ github.ref_name }}
+          path: ${{ runner.temp }}/release/
+          overwrite: true
+          if-no-files-found: error
+
+  # Isolated publication job: it never checks out candidate code and never
+  # runs candidate scripts. It only downloads the validated tarball, verifies
+  # it and the remote tag, then publishes that exact tarball to npm via
+  # trusted publishing (OIDC): no npm token is stored or used, and no GitHub
+  # Release is created.
+  publish-npm:
+    name: Publish npm package
+    needs: validate-and-package
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    environment: npm
+    concurrency:
+      group: npm-release
+      cancel-in-progress: false
+    env:
+      RELEASE_TAG: ${{ github.ref_name }}
+    steps:
+      # Trusted publishing and provenance generation require a GitHub-hosted
+      # runner and npm >= 11.5.1 on Node >= 22.14.0; Node 24 below satisfies
+      # the Node floor. The registry URL enables OIDC trusted publishing.
+      - name: Install Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          registry-url: https://registry.npmjs.org
+          package-manager-cache: false
+
+      - name: Verify npm version supports trusted publishing
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --input-type=module - "$(npm --version)" <<'EOF'
+          const [major, minor, patch] = process.argv[2].split(".").map(Number);
+
+          if (
+            major < 11 ||
+            (major === 11 && minor < 5) ||
+            (major === 11 && minor === 5 && patch < 1)
+          ) {
+            throw new Error("Trusted Publishing requires npm >= 11.5.1");
+          }
+          EOF
+
+      - name: Download release candidate
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-candidate-${{ github.ref_name }}
+          path: candidate
+
+      - name: Verify the single tarball, its checksum and metadata
+        env:
+          EXPECTED_SHA256: ${{ needs.validate-and-package.outputs.sha256 }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -t tarballs < <(find candidate -maxdepth 1 -type f -name '*.tgz' -print)
+          test "${#tarballs[@]}" -eq 1
+          expected="pi-kanso-${RELEASE_TAG#v}.tgz"
+          test "${tarballs[0]}" = "candidate/$expected"
+          test -f candidate/SHA256SUMS
+          [[ $EXPECTED_SHA256 =~ ^[0-9a-f]{64}$ ]]
+          test "$(cat candidate/SHA256SUMS)" = "$EXPECTED_SHA256  $expected"
+          (cd candidate && sha256sum --check --strict SHA256SUMS)
+          pkgdir="$RUNNER_TEMP/package-check"
+          mkdir -p "$pkgdir"
+          tar -xzf "${tarballs[0]}" -C "$pkgdir"
+          node --input-type=module - "$pkgdir/package/package.json" <<'EOF'
+          import { readFileSync } from "node:fs";
+
+          const pkg = JSON.parse(readFileSync(process.argv[2], "utf8"));
+          const tag = process.env.RELEASE_TAG;
+
+          if (!/^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/.test(tag)) {
+            throw new Error(`Invalid release tag: ${tag}`);
+          }
+          if (pkg.name !== "pi-kanso") {
+            throw new Error(`Unexpected package name: ${pkg.name}`);
+          }
+          if (tag !== `v${pkg.version}`) {
+            throw new Error(`Tag ${tag} does not match tarball version ${pkg.version}`);
+          }
+          if (
+            pkg.repository?.type !== "git" ||
+            pkg.repository?.url !== "git+https://github.com/Anthodev/pi-kanso.git"
+          ) {
+            throw new Error(`Unexpected repository: ${pkg.repository?.type} ${pkg.repository?.url}`);
+          }
+          EOF
+
+      - name: Verify the lightweight relay tag still points at the event commit
+        shell: bash
+        run: |
+          set -euo pipefail
+          ref="refs/tags/$RELEASE_TAG"
+          remote="$(git ls-remote --exit-code --refs "https://github.com/${GITHUB_REPOSITORY}.git" "$ref")"
+          test "$remote" = "$GITHUB_SHA"$'\t'"$ref"
+
+      - name: Check whether this version is already on npm
+        id: npm-version
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${RELEASE_TAG#v}"
+          status="$(curl -sS -o "$RUNNER_TEMP/npm-metadata.json" -w '%{http_code}' "https://registry.npmjs.org/pi-kanso/${version}")"
+          case "$status" in
+            200)
+              echo "published=true" >> "$GITHUB_OUTPUT"
+              ;;
+            404)
+              echo "published=false" >> "$GITHUB_OUTPUT"
+              ;;
+            *)
+              echo "npm registry returned HTTP $status for pi-kanso@${version}." >&2
+              exit 1
+              ;;
+          esac
+
+      # Retry (or first local publication) of an identical tarball: verify
+      # its dist.integrity against the registry and do not republish.
+      - name: Verify integrity of already published version
+        if: steps.npm-version.outputs.published == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${RELEASE_TAG#v}"
+          archive="pi-kanso-${version}.tgz"
+          node --input-type=module - "$RUNNER_TEMP/npm-metadata.json" "candidate/${archive}" <<'EOF'
+          import { createHash } from "node:crypto";
+          import { readFileSync } from "node:fs";
+
+          const metadata = JSON.parse(readFileSync(process.argv[2], "utf8"));
+          const bytes = readFileSync(process.argv[3]);
+          const integrity = `sha512-${createHash("sha512").update(bytes).digest("base64")}`;
+
+          if (metadata?.dist?.integrity !== integrity) {
+            throw new Error(
+              `npm already has different bytes for this version (registry integrity ${metadata?.dist?.integrity}, candidate integrity ${integrity})`,
+            );
+          }
+          EOF
+          echo "pi-kanso@${version} is already published with identical bytes (integrity verified); skipping npm publish."
+
+      - name: Publish package with trusted publishing
+        if: steps.npm-version.outputs.published == 'false'
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="pi-kanso-${RELEASE_TAG#v}.tgz"
+          npm publish "./candidate/${archive}" --access public --ignore-scripts --provenance
